@@ -7,7 +7,7 @@ from google import genai
 from google.genai import types
 
 # Narrator persona prepended to every TTS chunk.
-# The [slightly fast] tag controls pacing via Gemini's inline style syntax.
+# The [very fast] tag controls pacing via Gemini's inline style syntax.
 NARRATOR_PROMPT = """\
 專業的臺灣旁白，職業是有聲書配音員，語調沉穩，專業，擅長將困難的文字轉化為簡單的概念，讓人容易吸收。
 
@@ -23,7 +23,8 @@ lamp. The environment is intimate and focused, designed for long-form storytelli
 every nuance of the voice is captured.
 
 Director's Notes
-Deliver the text in a clear Taiwanese Mandarin accent. The tone should be consistently \
+Pacing: Speak as fast as possible
+Deliver the text in a clear 台灣口音. The tone should be consistently \
 professional and composed. Avoid excessive emotional spikes; instead, use subtle \
 intonation to highlight logical connections in the text. Pacing should be rhythmic and \
 deliberate, with intentional pauses after significant points to facilitate understanding. \
@@ -36,7 +37,7 @@ listener that the upcoming information will be explained clearly and simply.
 
 # Speed tag placed immediately before the book text.
 # Gemini TTS interprets bracket-style tags as inline pacing directives.
-_SPEED_TAG = "[slightly fast] "
+_SPEED_TAG = "[very fast] "
 
 _MAX_CHUNK_CHARS = 6000
 

@@ -63,10 +63,16 @@ def text_to_speech(
     model: str = "gemini-2.5-flash-preview-tts",
     voice: str = "Sadaltager",
     fmt: str = "wav",
+    on_chunk: callable = None,
+    max_chunks: int | None = None,
 ) -> bytes:
     chunks = _split_text(text)
+    if max_chunks is not None:
+        chunks = chunks[:max_chunks]
     pcm_parts: list[bytes] = []
-    for chunk in chunks:
+    for i, chunk in enumerate(chunks, start=1):
+        if on_chunk:
+            on_chunk(i, len(chunks))
         pcm_parts.append(_generate_chunk(client, chunk, model, voice))
     return _pcm_to_wav(b"".join(pcm_parts))
 

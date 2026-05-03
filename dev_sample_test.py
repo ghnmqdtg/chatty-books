@@ -1,5 +1,5 @@
 """
-Dev script: convert first 200 chars of a chapter to audio and save to output/test_sample.aac
+Dev script: convert first 200 chars of a chapter to audio and save to output/test_sample.wav
 Run with: python dev_sample_test.py
 """
 import os
@@ -10,11 +10,10 @@ from src.tts_client import create_client, text_to_speech
 
 load_dotenv()
 
-base_url = os.environ["TTS_API_BASE_URL"]
-api_key = os.environ["TTS_API_KEY"]
-model = os.environ.get("TTS_MODEL", "gpt-4o-mini-tts")
-voice = os.environ.get("TTS_VOICE", "cedar")
-fmt = os.environ.get("TTS_FORMAT", "aac")
+api_key = os.environ["GOOGLE_API_KEY"]
+model = os.environ.get("TTS_MODEL", "gemini-2.5-flash-preview-tts")
+voice = os.environ.get("TTS_VOICE", "Sadaltager")
+fmt = os.environ.get("TTS_FORMAT", "wav")
 
 epubs = discover_epubs("./input")
 if not epubs:
@@ -31,7 +30,7 @@ sample_text = chapter.text[:200]
 print(f"Chapter: {chapter.title}")
 print(f"Sample text ({len(sample_text)} chars):\n{sample_text}\n")
 
-client = create_client(base_url, api_key)
+client = create_client(api_key)
 print(f"Calling TTS API (model={model}, voice={voice}, format={fmt})...")
 audio = text_to_speech(client, sample_text, model=model, voice=voice, fmt=fmt)
 

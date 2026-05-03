@@ -39,10 +39,33 @@ def select_epub(input_dir: str | Path) -> Path | None:
     return epubs[int(choice) - 1]
 
 
-def confirm_conversion(book: EpubBook, output_dir: str | Path, fmt: str) -> bool:
+def select_start_chapter(book: EpubBook) -> int:
+    table = Table(title=f"{book.title} — Chapters", show_lines=False, box=None)
+    table.add_column("#", style="bold cyan", width=4)
+    table.add_column("Title", style="white")
+
+    for ch in book.chapters:
+        table.add_row(str(ch.index), ch.title)
+
+    console.print(table)
+
+    choice = Prompt.ask(
+        "Start from chapter",
+        default="1",
+        choices=[str(ch.index) for ch in book.chapters],
+        show_choices=False,
+    )
+    return int(choice)
+
+
+def confirm_conversion(book: EpubBook, output_dir: str | Path, fmt: str, from_chapter: int = 1) -> bool:
+    remaining = [ch for ch in book.chapters if ch.index >= from_chapter]
     console.print(f"\n[bold]Book:[/bold] {book.title}")
     console.print(f"[bold]Author:[/bold] {book.author}")
-    console.print(f"[bold]Chapters:[/bold] {len(book.chapters)}")
+    if from_chapter > 1:
+        console.print(f"[bold]Chapters:[/bold] {len(remaining)} of {len(book.chapters)} (from ch.{from_chapter})")
+    else:
+        console.print(f"[bold]Chapters:[/bold] {len(book.chapters)}")
     console.print(f"[bold]Output:[/bold] {Path(output_dir) / book.title}/")
     console.print(f"[bold]Format:[/bold] {fmt.upper()}\n")
     return Confirm.ask("Start conversion?")

@@ -9,7 +9,9 @@ from dotenv import load_dotenv
 from src.epub_parser import parse_epub
 from src.tts_client import create_client, text_to_speech, _split_text
 from src.audio_writer import make_output_path, save_audio
-from src.tui import select_epub, confirm_conversion, make_progress, console
+from src.tui import select_epub, select_start_chapter, confirm_conversion, make_progress, console
+
+_TEST_CHARS = 200
 
 
 def main() -> None:
@@ -39,15 +41,18 @@ def main() -> None:
         _run_test(book, output_dir, model, voice, fmt, api_key)
         return
 
-    if not confirm_conversion(book, output_dir, fmt):
+    from_chapter = select_start_chapter(book)
+    chapters = [ch for ch in book.chapters if ch.index >= from_chapter]
+
+    if not confirm_conversion(book, output_dir, fmt, from_chapter):
         console.print("Cancelled.")
         sys.exit(0)
 
     client = create_client(api_key)
 
     with make_progress() as progress:
-        task = progress.add_task("Converting...", total=len(book.chapters))
-        for chapter in book.chapters:
+        task = progress.add_task("Converting...", total=len(chapters))
+        for chapter in chapters:
             num_chunks = len(_split_text(chapter.text))
 
             def on_chunk(i: int, total: int, ch=chapter, nc=num_chunks) -> None:
@@ -68,24 +73,24 @@ def main() -> None:
             progress.advance(task)
 
     console.print(
-        f"\n[green]Done![/green] {len(book.chapters)} files saved to "
+        f"\n[green]Done![/green] {len(chapters)} files saved to "
         f"[bold]{Path(output_dir) / book.title}/[/bold]"
     )
 
 
 def _run_test(book, output_dir, model, voice, fmt, api_key) -> None:
     chapter = book.chapters[0]
-    chunks = _split_text(chapter.text)
+    sample = chapter.text[:_TEST_CHARS]
     console.print(
-        f"\n[yellow]Test mode[/yellow] — first chunk only "
-        f"({len(chunks[0])} chars of chapter '{chapter.title}')"
+        f"\n[yellow]Test mode[/yellow] — first {_TEST_CHARS} chars of "
+        f"chapter '{chapter.title}'"
     )
+    console.print(f"[dim]{sample}[/dim]\n")
     client = create_client(api_key)
     console.print("[dim]Calling TTS API...[/dim]")
     audio = text_to_speech(
-        client, chapter.text, model=model, voice=voice, fmt=fmt,
+        client, sample, model=model, voice=voice, fmt=fmt,
         on_chunk=lambda i, t: console.print(f"  chunk {i}/{t}"),
-        max_chunks=1,
     )
     out_path = Path(output_dir) / "test_output.wav"
     save_audio(out_path, audio)

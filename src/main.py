@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import os
 import sys
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 from dotenv import load_dotenv
 
-from src.epub_parser import parse_epub
-from src.tts_client import create_client, text_to_speech, _split_text
+from src.epub_parser import parse_epub, Chapter
+from src.tts_client import create_client, text_to_speech
 from src.audio_writer import make_output_path, save_audio
 from src.tui import select_epub, select_start_chapter, confirm_conversion, make_progress, console
 
@@ -25,6 +26,7 @@ def main() -> None:
     voice = os.environ.get("TTS_VOICE", "Sadaltager")
     fmt = os.environ.get("TTS_FORMAT", "wav")
     api_key = os.environ.get("GOOGLE_API_KEY", "")
+    concurrency = int(os.environ.get("TTS_CONCURRENCY", "5"))
 
     if not api_key:
         console.print("[red]GOOGLE_API_KEY is not set in .env[/red]")
@@ -49,52 +51,96 @@ def main() -> None:
         sys.exit(0)
 
     client = create_client(api_key)
+    failures: list[tuple[Chapter, Exception]] = []
 
     with make_progress() as progress:
         task = progress.add_task("Converting...", total=len(chapters))
-        for chapter in chapters:
-            num_chunks = len(_split_text(chapter.text))
 
-            def on_chunk(i: int, total: int, ch=chapter, nc=num_chunks) -> None:
-                progress.update(
-                    task,
-                    description=(
-                        f"[cyan]{ch.index:02d}[/cyan] {ch.title[:35]}"
-                        + (f" [dim](chunk {i}/{nc})[/dim]" if nc > 1 else "")
-                    ),
-                )
+        with ThreadPoolExecutor(max_workers=concurrency) as executor:
+            futures = {
+                executor.submit(
+                    _convert_chapter, ch, client, model, voice, fmt, output_dir, book.title
+                ): ch
+                for ch in chapters
+            }
+            for future in as_completed(futures):
+                ch = futures[future]
+                try:
+                    future.result()
+                    progress.update(task, description=f"[green]✓[/green] {ch.index:02d} {ch.title[:45]}")
+                except Exception as exc:
+                    failures.append((ch, exc))
+                    progress.update(task, description=f"[red]✗[/red] {ch.index:02d} {ch.title[:45]}")
+                progress.advance(task)
 
-            audio = text_to_speech(
-                client, chapter.text, model=model, voice=voice, fmt=fmt,
-                on_chunk=on_chunk,
-            )
-            out_path = make_output_path(output_dir, book.title, chapter.index, chapter.title, fmt)
-            save_audio(out_path, audio)
-            progress.advance(task)
-
+    success = len(chapters) - len(failures)
     console.print(
-        f"\n[green]Done![/green] {len(chapters)} files saved to "
+        f"\n[green]Done![/green] {success}/{len(chapters)} chapters saved to "
         f"[bold]{Path(output_dir) / book.title}/[/bold]"
     )
+    if failures:
+        console.print(f"\n[red]{len(failures)} chapter(s) failed:[/red]")
+        for ch, exc in sorted(failures, key=lambda x: x[0].index):
+            console.print(f"  [dim]{ch.index:02d}[/dim] {ch.title}: {exc}")
+
+
+def _convert_chapter(
+    chapter: Chapter,
+    client,
+    model: str,
+    voice: str,
+    fmt: str,
+    output_dir: str,
+    book_title: str,
+) -> None:
+    audio = text_to_speech(client, chapter.text, model=model, voice=voice, fmt=fmt)
+    out_path = make_output_path(output_dir, book_title, chapter.index, chapter.title, fmt)
+    save_audio(out_path, audio)
 
 
 def _run_test(book, output_dir, model, voice, fmt, api_key) -> None:
-    chapter = book.chapters[0]
-    sample = chapter.text[:_TEST_CHARS]
+    test_chapters = book.chapters[:2]
     console.print(
         f"\n[yellow]Test mode[/yellow] — first {_TEST_CHARS} chars of "
-        f"chapter '{chapter.title}'"
+        f"{len(test_chapters)} chapters in parallel"
     )
-    console.print(f"[dim]{sample}[/dim]\n")
+    for ch in test_chapters:
+        console.print(f"  [dim]{ch.index:02d} {ch.title}[/dim]")
+    console.print()
+
     client = create_client(api_key)
-    console.print("[dim]Calling TTS API...[/dim]")
-    audio = text_to_speech(
-        client, sample, model=model, voice=voice, fmt=fmt,
-        on_chunk=lambda i, t: console.print(f"  chunk {i}/{t}"),
-    )
-    out_path = Path(output_dir) / "test_output.wav"
-    save_audio(out_path, audio)
-    console.print(f"[green]OK[/green] — {len(audio):,} bytes → {out_path}")
+
+    # Stub chapters with truncated text so we exercise the real parallel path
+    from dataclasses import replace
+    stub_chapters = [replace(ch, text=ch.text[:_TEST_CHARS]) for ch in test_chapters]
+
+    failures: list[tuple[Chapter, Exception]] = []
+
+    with make_progress() as progress:
+        task = progress.add_task("Testing...", total=len(stub_chapters))
+        with ThreadPoolExecutor(max_workers=len(stub_chapters)) as executor:
+            futures = {
+                executor.submit(
+                    _convert_chapter, ch, client, model, voice, fmt, output_dir, book.title
+                ): ch
+                for ch in stub_chapters
+            }
+            for future in as_completed(futures):
+                ch = futures[future]
+                try:
+                    future.result()
+                    progress.update(task, description=f"[green]✓[/green] {ch.index:02d} {ch.title[:45]}")
+                except Exception as exc:
+                    failures.append((ch, exc))
+                    progress.update(task, description=f"[red]✗[/red] {ch.index:02d} {ch.title[:45]}")
+                progress.advance(task)
+
+    if failures:
+        console.print(f"\n[red]{len(failures)} chapter(s) failed:[/red]")
+        for ch, exc in failures:
+            console.print(f"  {ch.index:02d} {ch.title}: {exc}")
+    else:
+        console.print(f"\n[green]OK[/green] — parallel test passed, files in {Path(output_dir) / book.title}/")
 
 
 if __name__ == "__main__":

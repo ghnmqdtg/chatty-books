@@ -6,23 +6,47 @@ import wave
 from google import genai
 from google.genai import types
 
-# Used only when the provider supports it (e.g. gpt-4o-mini-tts).
-# Gemini TTS has no instructions parameter — voice style comes from voice selection.
-VOICE_INSTRUCTION = (
-    "Speak as a calm, thoughtful book narrator — warm and conversational, "
-    "like a knowledgeable friend sharing ideas with you. Maintain steady "
-    "pacing with natural pauses at punctuation. Be clear and grounded, "
-    "neither theatrical nor flat. When reading lists or quoted material, "
-    "give them slight emphasis without exaggeration."
-)
+# Narrator persona prepended to every TTS chunk.
+# The [slightly fast] tag controls pacing via Gemini's inline style syntax.
+NARRATOR_PROMPT = """\
+專業的臺灣旁白，職業是有聲書配音員，語調沉穩，專業，擅長將困難的文字轉化為簡單的概念，讓人容易吸收。
+
+Audio Profile
+The persona is a seasoned Taiwanese audiobook narrator and professional educator. \
+This character possesses a voice that is calm, steady, and authoritative yet deeply \
+approachable. They have a talent for deconstructing intricate jargon into digestible \
+insights, acting as a bridge between complex knowledge and the everyday listener.
+
+Scene
+The setting is a high-end, silent recording booth filled with the warm glow of a desk \
+lamp. The environment is intimate and focused, designed for long-form storytelling where \
+every nuance of the voice is captured.
+
+Director's Notes
+Deliver the text in a clear Taiwanese Mandarin accent. The tone should be consistently \
+professional and composed. Avoid excessive emotional spikes; instead, use subtle \
+intonation to highlight logical connections in the text. Pacing should be rhythmic and \
+deliberate, with intentional pauses after significant points to facilitate understanding. \
+Ensure the articulation is crisp but natural.
+
+The narrator is introducing a difficult chapter in a non-fiction book, reassuring the \
+listener that the upcoming information will be explained clearly and simply.
+
+"""
+
+# Speed tag placed immediately before the book text.
+# Gemini TTS interprets bracket-style tags as inline pacing directives.
+_SPEED_TAG = "[slightly fast] "
 
 _MAX_CHUNK_CHARS = 6000
-_PLAYBACK_SPEED = 1.25
 
 # Gemini TTS output: PCM 24kHz mono 16-bit
 _GEMINI_SAMPLE_RATE = 24000
 _GEMINI_CHANNELS = 1
 _GEMINI_SAMPLE_WIDTH = 2  # bytes (16-bit)
+
+# Sentence-ending punctuation (Chinese + Western)
+_SENTENCE_END = frozenset("。！？…!?.")
 
 
 def create_client(api_key: str) -> genai.Client:
@@ -39,9 +63,10 @@ def text_to_speech(
     chunks = _split_text(text)
     pcm_parts: list[bytes] = []
     for chunk in chunks:
+        content = NARRATOR_PROMPT + _SPEED_TAG + chunk
         response = client.models.generate_content(
             model=model,
-            contents=chunk,
+            contents=content,
             config=types.GenerateContentConfig(
                 response_modalities=["AUDIO"],
                 speech_config=types.SpeechConfig(
@@ -57,21 +82,14 @@ def text_to_speech(
     return _pcm_to_wav(b"".join(pcm_parts))
 
 
-def _pcm_to_wav(pcm_data: bytes, speed: float = _PLAYBACK_SPEED) -> bytes:
-    # Writing a higher sample rate into the header makes players decode the
-    # same PCM frames faster, achieving speed-up without resampling.
-    effective_rate = int(_GEMINI_SAMPLE_RATE * speed)
+def _pcm_to_wav(pcm_data: bytes) -> bytes:
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wf:
         wf.setnchannels(_GEMINI_CHANNELS)
         wf.setsampwidth(_GEMINI_SAMPLE_WIDTH)
-        wf.setframerate(effective_rate)
+        wf.setframerate(_GEMINI_SAMPLE_RATE)
         wf.writeframes(pcm_data)
     return buf.getvalue()
-
-
-# Sentence-ending punctuation (Chinese + Western)
-_SENTENCE_END = frozenset("。！？…!?.")
 
 
 def _split_text(text: str) -> list[str]:
@@ -109,12 +127,10 @@ def _split_at_sentences(text: str) -> list[str]:
         if end >= len(text):
             chunks.append(text[start:])
             break
-        # Walk back from the limit to find the last sentence boundary
         cut = end
         while cut > start and text[cut - 1] not in _SENTENCE_END:
             cut -= 1
         if cut == start:
-            # No sentence boundary found — fall back to the limit
             cut = end
         chunks.append(text[start:cut])
         start = cut

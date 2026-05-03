@@ -54,6 +54,9 @@ def create_client(api_key: str) -> genai.Client:
     return genai.Client(api_key=api_key)
 
 
+_MAX_RETRIES = 3
+
+
 def text_to_speech(
     client: genai.Client,
     text: str,
@@ -64,23 +67,41 @@ def text_to_speech(
     chunks = _split_text(text)
     pcm_parts: list[bytes] = []
     for chunk in chunks:
-        content = NARRATOR_PROMPT + _SPEED_TAG + chunk
-        response = client.models.generate_content(
-            model=model,
-            contents=content,
-            config=types.GenerateContentConfig(
-                response_modalities=["AUDIO"],
-                speech_config=types.SpeechConfig(
-                    voice_config=types.VoiceConfig(
-                        prebuilt_voice_config=types.PrebuiltVoiceConfig(
-                            voice_name=voice,
-                        )
-                    )
-                ),
-            ),
-        )
-        pcm_parts.append(response.candidates[0].content.parts[0].inline_data.data)
+        pcm_parts.append(_generate_chunk(client, chunk, model, voice))
     return _pcm_to_wav(b"".join(pcm_parts))
+
+
+def _generate_chunk(
+    client: genai.Client,
+    chunk: str,
+    model: str,
+    voice: str,
+) -> bytes:
+    content = NARRATOR_PROMPT + _SPEED_TAG + chunk
+    config = types.GenerateContentConfig(
+        response_modalities=["AUDIO"],
+        speech_config=types.SpeechConfig(
+            voice_config=types.VoiceConfig(
+                prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=voice)
+            )
+        ),
+    )
+    for attempt in range(1, _MAX_RETRIES + 1):
+        response = client.models.generate_content(
+            model=model, contents=content, config=config
+        )
+        try:
+            data = response.candidates[0].content.parts[0].inline_data.data
+            if data:
+                return data
+        except (IndexError, AttributeError, TypeError):
+            pass
+        if attempt < _MAX_RETRIES:
+            continue
+    raise RuntimeError(
+        f"Gemini TTS returned no audio after {_MAX_RETRIES} attempts. "
+        f"finish_reason={getattr(response.candidates[0], 'finish_reason', 'unknown')}"
+    )
 
 
 def _pcm_to_wav(pcm_data: bytes) -> bytes:

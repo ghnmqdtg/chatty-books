@@ -6,11 +6,14 @@ import time
 import wave
 from pathlib import Path
 
+import numpy as np
 from google import genai
 from google.genai import types
 
-# Narrator persona prepended to every TTS chunk.
-# The [very fast] tag controls pacing via Gemini's inline style syntax.
+# ---------------------------------------------------------------------------
+# Gemini backend constants
+# ---------------------------------------------------------------------------
+
 NARRATOR_PROMPT = """\
 專業的臺灣旁白，職業是有聲書配音員，語調沉穩，專業，擅長將困難的文字轉化為簡單的概念，讓人容易吸收。
 
@@ -38,27 +41,63 @@ listener that the upcoming information will be explained clearly and simply.
 
 """
 
-# Speed tag placed immediately before the book text.
-# Gemini TTS interprets bracket-style tags as inline pacing directives.
 _SPEED_TAG = "[very fast] "
 
-_MAX_CHUNK_CHARS = 3000
+_MAX_RETRIES = 5
+_RETRY_DELAY_DEFAULT = 60.0
 
-# Gemini TTS output: PCM 24kHz mono 16-bit
+# ---------------------------------------------------------------------------
+# Shared audio constants (both backends output 24kHz mono 16-bit)
+# ---------------------------------------------------------------------------
+
+_MAX_CHUNK_CHARS = 3000
 _GEMINI_SAMPLE_RATE = 24000
 _GEMINI_CHANNELS = 1
-_GEMINI_SAMPLE_WIDTH = 2  # bytes (16-bit)
-
-# Sentence-ending punctuation (Chinese + Western)
+_GEMINI_SAMPLE_WIDTH = 2
 _SENTENCE_END = frozenset("。！？…!?.")
 
+# ---------------------------------------------------------------------------
+# Kokoro backend
+# ---------------------------------------------------------------------------
+
+_ZH_REPO = "hexgrad/Kokoro-82M-v1.1-zh"
+_EN_REPO = "hexgrad/Kokoro-82M"
+
+
+def create_pipelines() -> dict:
+    from kokoro import KModel, KPipeline  # lazy import — only when backend=kokoro
+    zh_model = KModel(repo_id=_ZH_REPO).to("cpu").eval()
+    en_model = KModel(repo_id=_EN_REPO).to("cpu").eval()
+    return {
+        "z": KPipeline(lang_code="z", repo_id=_ZH_REPO, model=zh_model),
+        "a": KPipeline(lang_code="a", repo_id=_EN_REPO, model=en_model),
+    }
+
+
+def _detect_lang(text: str) -> str:
+    cjk = sum(
+        1 for c in text
+        if "一" <= c <= "鿿"
+        or "㐀" <= c <= "䶿"
+        or "豈" <= c <= "﫿"
+    )
+    return "z" if cjk / max(len(text), 1) > 0.15 else "a"
+
+
+def _generate_chunk_kokoro(pipeline, chunk: str, voice: str, speed: float) -> bytes:
+    arrays = [audio for _, _, audio in pipeline(chunk, voice=voice, speed=speed)]
+    if not arrays:
+        return b""
+    combined = np.concatenate(arrays)
+    return (combined * 32767).clip(-32768, 32767).astype(np.int16).tobytes()
+
+
+# ---------------------------------------------------------------------------
+# Gemini backend
+# ---------------------------------------------------------------------------
 
 def create_client(api_key: str) -> genai.Client:
     return genai.Client(api_key=api_key)
-
-
-_MAX_RETRIES = 5
-_RETRY_DELAY_DEFAULT = 60.0  # fallback wait when API doesn't specify
 
 
 def _parse_retry_delay(error_msg: str) -> float:
@@ -66,38 +105,7 @@ def _parse_retry_delay(error_msg: str) -> float:
     return float(match.group(1)) + 2 if match else _RETRY_DELAY_DEFAULT
 
 
-def text_to_speech(
-    client: genai.Client,
-    text: str,
-    model: str = "gemini-2.5-flash-preview-tts",
-    voice: str = "Sadaltager",
-    fmt: str = "wav",
-    on_chunk: callable = None,
-    max_chunks: int | None = None,
-    chunk_cache_dir: Path | None = None,
-) -> bytes:
-    chunks = _split_text(text)
-    if max_chunks is not None:
-        chunks = chunks[:max_chunks]
-    pcm_parts: list[bytes] = []
-    for i, chunk in enumerate(chunks, start=1):
-        if on_chunk:
-            on_chunk(i, len(chunks))
-        if chunk_cache_dir is not None:
-            cache_path = Path(chunk_cache_dir) / f"{i:04d}.pcm"
-            if cache_path.exists():
-                pcm_parts.append(cache_path.read_bytes())
-                continue
-            pcm = _generate_chunk(client, chunk, model, voice)
-            cache_path.parent.mkdir(parents=True, exist_ok=True)
-            cache_path.write_bytes(pcm)
-            pcm_parts.append(pcm)
-        else:
-            pcm_parts.append(_generate_chunk(client, chunk, model, voice))
-    return _pcm_to_wav(b"".join(pcm_parts))
-
-
-def _generate_chunk(
+def _generate_chunk_gemini(
     client: genai.Client,
     chunk: str,
     model: str,
@@ -121,7 +129,6 @@ def _generate_chunk(
             data = response.candidates[0].content.parts[0].inline_data.data
             if data:
                 return data
-            # Model returned a response but no audio — treat as transient
             raise RuntimeError(
                 f"no audio in response (finish_reason="
                 f"{getattr(response.candidates[0], 'finish_reason', 'unknown')})"
@@ -134,14 +141,65 @@ def _generate_chunk(
             if "429" in msg or "RESOURCE_EXHAUSTED" in msg:
                 delay = _parse_retry_delay(msg)
             elif "500" in msg or "INTERNAL" in msg:
-                delay = 2 ** attempt  # 2s, 4s, 8s …
+                delay = 2 ** attempt
             else:
-                raise  # unexpected error — don't retry
+                raise
             time.sleep(delay)
     raise RuntimeError(
         f"Gemini TTS failed after {_MAX_RETRIES} attempts: {last_exc}"
     )
 
+
+# ---------------------------------------------------------------------------
+# Unified entry point
+# ---------------------------------------------------------------------------
+
+def text_to_speech(
+    engine,
+    text: str,
+    zh_voice: str = "zf_001",
+    en_voice: str = "af_heart",
+    speed: float = 1.0,
+    model: str = "gemini-2.5-flash-preview-tts",
+    voice: str = "Sadaltager",
+    fmt: str = "wav",
+    on_chunk: callable = None,
+    max_chunks: int | None = None,
+    chunk_cache_dir: Path | None = None,
+) -> bytes:
+    chunks = _split_text(text)
+    if max_chunks is not None:
+        chunks = chunks[:max_chunks]
+    is_kokoro = isinstance(engine, dict)
+    pcm_parts: list[bytes] = []
+
+    for i, chunk in enumerate(chunks, start=1):
+        if on_chunk:
+            on_chunk(i, len(chunks))
+
+        cache_path = Path(chunk_cache_dir) / f"{i:04d}.pcm" if chunk_cache_dir else None
+        if cache_path is not None and cache_path.exists():
+            pcm_parts.append(cache_path.read_bytes())
+            continue
+
+        if is_kokoro:
+            lang = _detect_lang(chunk)
+            v = zh_voice if lang == "z" else en_voice
+            pcm = _generate_chunk_kokoro(engine[lang], chunk, v, speed)
+        else:
+            pcm = _generate_chunk_gemini(engine, chunk, model, voice)
+
+        if cache_path is not None:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            cache_path.write_bytes(pcm)
+        pcm_parts.append(pcm)
+
+    return _pcm_to_wav(b"".join(pcm_parts))
+
+
+# ---------------------------------------------------------------------------
+# Shared utilities
+# ---------------------------------------------------------------------------
 
 def _pcm_to_wav(pcm_data: bytes) -> bytes:
     buf = io.BytesIO()
@@ -163,7 +221,7 @@ def _split_text(text: str) -> list[str]:
     current_len = 0
 
     for para in paragraphs:
-        para_len = len(para) + 1  # +1 for the newline
+        para_len = len(para) + 1
         if current_len + para_len > _MAX_CHUNK_CHARS and current_parts:
             chunks.append("\n".join(current_parts))
             current_parts = []

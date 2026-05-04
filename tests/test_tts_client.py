@@ -3,11 +3,15 @@ import wave
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import numpy as np
+
 from src.tts_client import (
     _split_text,
     _split_at_sentences,
     _pcm_to_wav,
     _parse_retry_delay,
+    _detect_lang,
+    _generate_chunk_kokoro,
     text_to_speech,
     NARRATOR_PROMPT,
     _SPEED_TAG,
@@ -200,3 +204,102 @@ def test_chunk_cache_creates_dir_if_missing(tmp_path):
     client = _make_mock_client()
     text_to_speech(client, "Short text.", chunk_cache_dir=cache_dir)
     assert (cache_dir / "0001.pcm").exists()
+
+
+# --- Kokoro backend ---
+
+def _make_mock_pipeline(audio: np.ndarray | None = None) -> MagicMock:
+    if audio is None:
+        audio = np.zeros(100, dtype=np.float32)
+    pipeline = MagicMock()
+    pipeline.return_value = iter([("", "", audio)])
+    return pipeline
+
+
+def _make_mock_pipelines(audio: np.ndarray | None = None) -> dict:
+    pipeline = _make_mock_pipeline(audio)
+    return {"z": pipeline, "a": pipeline}
+
+
+# --- _detect_lang ---
+
+def test_detect_lang_chinese():
+    assert _detect_lang("這是一段中文文字，用來測試語言偵測功能。") == "z"
+
+
+def test_detect_lang_english():
+    assert _detect_lang("This is a sentence in English without any Chinese characters.") == "a"
+
+
+def test_detect_lang_mixed_mostly_chinese():
+    # >15% CJK → Chinese
+    assert _detect_lang("中文" * 10 + "abc") == "z"
+
+
+def test_detect_lang_mixed_mostly_english():
+    # <15% CJK → English
+    assert _detect_lang("abc" * 50 + "中") == "a"
+
+
+# --- _generate_chunk_kokoro ---
+
+def test_generate_chunk_kokoro_returns_pcm_bytes():
+    audio = np.array([0.5, -0.5, 0.0], dtype=np.float32)
+    pipeline = _make_mock_pipeline(audio)
+    pcm = _generate_chunk_kokoro(pipeline, "Test.", "zf_001", 1.0)
+    assert isinstance(pcm, bytes)
+    assert len(pcm) == 6  # 3 float32 samples × 2 bytes (int16)
+
+
+def test_generate_chunk_kokoro_clips_values():
+    audio = np.array([2.0, -2.0], dtype=np.float32)  # beyond ±1.0
+    pipeline = _make_mock_pipeline(audio)
+    pcm = _generate_chunk_kokoro(pipeline, "Test.", "zf_001", 1.0)
+    samples = np.frombuffer(pcm, dtype=np.int16)
+    assert samples[0] == 32767
+    assert samples[1] == -32768
+
+
+def test_generate_chunk_kokoro_empty_response():
+    pipeline = MagicMock()
+    pipeline.return_value = iter([])  # no audio yielded
+    pcm = _generate_chunk_kokoro(pipeline, "Test.", "zf_001", 1.0)
+    assert pcm == b""
+
+
+# --- text_to_speech with Kokoro engine ---
+
+def test_tts_kokoro_returns_valid_wav():
+    pipelines = _make_mock_pipelines()
+    result = text_to_speech(pipelines, "這是測試文字。")
+    with wave.open(io.BytesIO(result), "rb") as wf:
+        assert wf.getnchannels() == 1
+        assert wf.getframerate() == 24000
+
+
+def test_tts_kokoro_selects_zh_pipeline_for_chinese():
+    zh_pipeline = _make_mock_pipeline()
+    en_pipeline = _make_mock_pipeline()
+    pipelines = {"z": zh_pipeline, "a": en_pipeline}
+    text_to_speech(pipelines, "這是中文。")
+    assert zh_pipeline.call_count == 1
+    assert en_pipeline.call_count == 0
+
+
+def test_tts_kokoro_selects_en_pipeline_for_english():
+    zh_pipeline = _make_mock_pipeline()
+    en_pipeline = _make_mock_pipeline()
+    pipelines = {"z": zh_pipeline, "a": en_pipeline}
+    text_to_speech(pipelines, "This is English text.")
+    assert en_pipeline.call_count == 1
+    assert zh_pipeline.call_count == 0
+
+
+def test_tts_kokoro_chunk_cache(tmp_path):
+    pipelines = _make_mock_pipelines()
+    text_to_speech(pipelines, "短句。", chunk_cache_dir=tmp_path)
+    assert (tmp_path / "0001.pcm").exists()
+    # Second call should hit cache, not call pipeline
+    pipelines2 = _make_mock_pipelines()
+    text_to_speech(pipelines2, "短句。", chunk_cache_dir=tmp_path)
+    assert pipelines2["z"].call_count == 0

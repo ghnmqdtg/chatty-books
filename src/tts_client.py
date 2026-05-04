@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import io
+import re
+import time
 import wave
+from pathlib import Path
 
 from google import genai
 from google.genai import types
@@ -39,7 +42,7 @@ listener that the upcoming information will be explained clearly and simply.
 # Gemini TTS interprets bracket-style tags as inline pacing directives.
 _SPEED_TAG = "[very fast] "
 
-_MAX_CHUNK_CHARS = 6000
+_MAX_CHUNK_CHARS = 3000
 
 # Gemini TTS output: PCM 24kHz mono 16-bit
 _GEMINI_SAMPLE_RATE = 24000
@@ -54,7 +57,13 @@ def create_client(api_key: str) -> genai.Client:
     return genai.Client(api_key=api_key)
 
 
-_MAX_RETRIES = 3
+_MAX_RETRIES = 5
+_RETRY_DELAY_DEFAULT = 60.0  # fallback wait when API doesn't specify
+
+
+def _parse_retry_delay(error_msg: str) -> float:
+    match = re.search(r"retryDelay.*?(\d+)s", error_msg)
+    return float(match.group(1)) + 2 if match else _RETRY_DELAY_DEFAULT
 
 
 def text_to_speech(
@@ -65,6 +74,7 @@ def text_to_speech(
     fmt: str = "wav",
     on_chunk: callable = None,
     max_chunks: int | None = None,
+    chunk_cache_dir: Path | None = None,
 ) -> bytes:
     chunks = _split_text(text)
     if max_chunks is not None:
@@ -73,7 +83,17 @@ def text_to_speech(
     for i, chunk in enumerate(chunks, start=1):
         if on_chunk:
             on_chunk(i, len(chunks))
-        pcm_parts.append(_generate_chunk(client, chunk, model, voice))
+        if chunk_cache_dir is not None:
+            cache_path = Path(chunk_cache_dir) / f"{i:04d}.pcm"
+            if cache_path.exists():
+                pcm_parts.append(cache_path.read_bytes())
+                continue
+            pcm = _generate_chunk(client, chunk, model, voice)
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            cache_path.write_bytes(pcm)
+            pcm_parts.append(pcm)
+        else:
+            pcm_parts.append(_generate_chunk(client, chunk, model, voice))
     return _pcm_to_wav(b"".join(pcm_parts))
 
 
@@ -92,21 +112,34 @@ def _generate_chunk(
             )
         ),
     )
+    last_exc: Exception | None = None
     for attempt in range(1, _MAX_RETRIES + 1):
-        response = client.models.generate_content(
-            model=model, contents=content, config=config
-        )
         try:
+            response = client.models.generate_content(
+                model=model, contents=content, config=config
+            )
             data = response.candidates[0].content.parts[0].inline_data.data
             if data:
                 return data
-        except (IndexError, AttributeError, TypeError):
-            pass
-        if attempt < _MAX_RETRIES:
-            continue
+            # Model returned a response but no audio — treat as transient
+            raise RuntimeError(
+                f"no audio in response (finish_reason="
+                f"{getattr(response.candidates[0], 'finish_reason', 'unknown')})"
+            )
+        except Exception as exc:
+            last_exc = exc
+            msg = str(exc)
+            if attempt == _MAX_RETRIES:
+                break
+            if "429" in msg or "RESOURCE_EXHAUSTED" in msg:
+                delay = _parse_retry_delay(msg)
+            elif "500" in msg or "INTERNAL" in msg:
+                delay = 2 ** attempt  # 2s, 4s, 8s …
+            else:
+                raise  # unexpected error — don't retry
+            time.sleep(delay)
     raise RuntimeError(
-        f"Gemini TTS returned no audio after {_MAX_RETRIES} attempts. "
-        f"finish_reason={getattr(response.candidates[0], 'finish_reason', 'unknown')}"
+        f"Gemini TTS failed after {_MAX_RETRIES} attempts: {last_exc}"
     )
 
 

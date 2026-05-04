@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -50,18 +51,27 @@ def main() -> None:
         console.print("Cancelled.")
         sys.exit(0)
 
+    skipped = [
+        ch for ch in chapters
+        if make_output_path(output_dir, book.title, ch.index, ch.title, fmt).exists()
+    ]
+    pending = [ch for ch in chapters if ch not in skipped]
+
+    if skipped:
+        console.print(f"[dim]Skipping {len(skipped)} already exported chapter(s).[/dim]")
+
     client = create_client(api_key)
     failures: list[tuple[Chapter, Exception]] = []
 
     with make_progress() as progress:
-        task = progress.add_task("Converting...", total=len(chapters))
+        task = progress.add_task("Converting...", total=len(pending))
 
         with ThreadPoolExecutor(max_workers=concurrency) as executor:
             futures = {
                 executor.submit(
                     _convert_chapter, ch, client, model, voice, fmt, output_dir, book.title
                 ): ch
-                for ch in chapters
+                for ch in pending
             }
             for future in as_completed(futures):
                 ch = futures[future]
@@ -73,10 +83,12 @@ def main() -> None:
                     progress.update(task, description=f"[red]✗[/red] {ch.index:02d} {ch.title[:45]}")
                 progress.advance(task)
 
-    success = len(chapters) - len(failures)
+    success = len(pending) - len(failures)
+    total_done = success + len(skipped)
     console.print(
-        f"\n[green]Done![/green] {success}/{len(chapters)} chapters saved to "
+        f"\n[green]Done![/green] {total_done}/{len(chapters)} chapters ready in "
         f"[bold]{Path(output_dir) / book.title}/[/bold]"
+        + (f" ({len(skipped)} skipped, {success} new)" if skipped else "")
     )
     if failures:
         console.print(f"\n[red]{len(failures)} chapter(s) failed:[/red]")
@@ -93,9 +105,15 @@ def _convert_chapter(
     output_dir: str,
     book_title: str,
 ) -> None:
-    audio = text_to_speech(client, chapter.text, model=model, voice=voice, fmt=fmt)
     out_path = make_output_path(output_dir, book_title, chapter.index, chapter.title, fmt)
+    cache_dir = out_path.parent / ".cache" / f"{chapter.index:02d}"
+    audio = text_to_speech(
+        client, chapter.text, model=model, voice=voice, fmt=fmt,
+        chunk_cache_dir=cache_dir,
+    )
     save_audio(out_path, audio)
+    if cache_dir.exists():
+        shutil.rmtree(cache_dir)
 
 
 def _run_test(book, output_dir, model, voice, fmt, api_key) -> None:

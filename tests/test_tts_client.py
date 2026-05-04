@@ -1,11 +1,13 @@
 import io
 import wave
+from pathlib import Path
 from unittest.mock import MagicMock
 
 from src.tts_client import (
     _split_text,
     _split_at_sentences,
     _pcm_to_wav,
+    _parse_retry_delay,
     text_to_speech,
     NARRATOR_PROMPT,
     _SPEED_TAG,
@@ -20,10 +22,10 @@ def test_split_short_text_no_split():
 
 
 def test_split_long_text_on_newline():
-    para = "A" * 3000
+    para = "A" * 1600
     chunks = _split_text("\n".join([para, para]))
     assert len(chunks) == 2
-    assert all(len(c) <= 6000 for c in chunks)
+    assert all(len(c) <= 3000 for c in chunks)
 
 
 def test_split_preserves_all_content():
@@ -38,7 +40,7 @@ def test_split_very_long_single_paragraph_uses_sentence_split():
     sentence = "這是一個句子。" * 1500  # ~10500 chars
     chunks = _split_text(sentence)
     assert len(chunks) > 1
-    assert all(len(c) <= 6000 for c in chunks)
+    assert all(len(c) <= 3000 for c in chunks)
     for chunk in chunks[:-1]:
         assert chunk[-1] in "。！？…!?."
 
@@ -51,26 +53,37 @@ def test_split_empty_chunks_excluded():
 # --- _split_at_sentences ---
 
 def test_split_at_sentences_cuts_at_chinese_period():
-    sentence = "第一句。" * 2000  # ~8000 chars
+    sentence = "第一句。" * 1000  # ~4000 chars
     chunks = _split_at_sentences(sentence)
-    assert all(len(c) <= 6000 for c in chunks)
+    assert all(len(c) <= 3000 for c in chunks)
     for chunk in chunks[:-1]:
         assert chunk.endswith("。")
 
 
 def test_split_at_sentences_cuts_at_western_period():
-    sentence = "This is a sentence. " * 400  # ~8000 chars
+    sentence = "This is a sentence. " * 200  # ~4000 chars
     chunks = _split_at_sentences(sentence)
-    assert all(len(c) <= 6000 for c in chunks)
+    assert all(len(c) <= 3000 for c in chunks)
     for chunk in chunks[:-1]:
         assert chunk[-1] in ".!?"
 
 
 def test_split_at_sentences_fallback_when_no_boundary():
-    text = "A" * 15000
+    text = "A" * 9000
     chunks = _split_at_sentences(text)
-    assert all(len(c) <= 6000 for c in chunks)
+    assert all(len(c) <= 3000 for c in chunks)
     assert "".join(chunks) == text
+
+
+# --- _parse_retry_delay ---
+
+def test_parse_retry_delay_extracts_seconds():
+    msg = "retryDelay': '39s'"
+    assert _parse_retry_delay(msg) == 41.0  # 39 + 2s buffer
+
+
+def test_parse_retry_delay_fallback_when_missing():
+    assert _parse_retry_delay("some other error") == 60.0
 
 
 def test_split_at_sentences_short_text_unchanged():
@@ -134,7 +147,7 @@ def test_tts_narrator_prompt_before_speed_tag_before_text():
 def test_tts_multi_chunk_concatenates_pcm():
     pcm_chunk = b"\x01\x00" * 100
     client = _make_mock_client(pcm_chunk)
-    long_text = "\n".join(["A" * 4000, "B" * 4000])
+    long_text = "\n".join(["A" * 2000, "B" * 2000])
     result = text_to_speech(client, long_text)
     assert client.models.generate_content.call_count == 2
     with wave.open(io.BytesIO(result), "rb") as wf:
@@ -148,3 +161,42 @@ def test_tts_passes_correct_model_and_voice():
     assert call_kwargs["model"] == "gemini-2.5-pro-preview-tts"
     speech_cfg = call_kwargs["config"].speech_config
     assert speech_cfg.voice_config.prebuilt_voice_config.voice_name == "Kore"
+
+
+# --- chunk_cache_dir ---
+
+def test_chunk_cache_saves_pcm_to_disk(tmp_path):
+    pcm = b"\x01\x02" * 100
+    client = _make_mock_client(pcm)
+    text_to_speech(client, "Short text.", chunk_cache_dir=tmp_path)
+    cache_file = tmp_path / "0001.pcm"
+    assert cache_file.exists()
+    assert cache_file.read_bytes() == pcm
+
+
+def test_chunk_cache_hit_skips_api_call(tmp_path):
+    cached_pcm = b"\xAB\xCD" * 100
+    (tmp_path / "0001.pcm").write_bytes(cached_pcm)
+    client = _make_mock_client()
+    text_to_speech(client, "Short text.", chunk_cache_dir=tmp_path)
+    assert client.models.generate_content.call_count == 0
+
+
+def test_chunk_cache_partial_resume(tmp_path):
+    pcm_chunk = b"\x01\x00" * 100
+    cached_pcm = b"\xFF\x00" * 100
+    # Pre-cache only chunk 1; chunk 2 must be generated
+    (tmp_path / "0001.pcm").write_bytes(cached_pcm)
+    client = _make_mock_client(pcm_chunk)
+    long_text = "\n".join(["A" * 2000, "B" * 2000])
+    result = text_to_speech(client, long_text, chunk_cache_dir=tmp_path)
+    assert client.models.generate_content.call_count == 1
+    with wave.open(io.BytesIO(result), "rb") as wf:
+        assert wf.getnframes() == 200
+
+
+def test_chunk_cache_creates_dir_if_missing(tmp_path):
+    cache_dir = tmp_path / "subdir" / "cache"
+    client = _make_mock_client()
+    text_to_speech(client, "Short text.", chunk_cache_dir=cache_dir)
+    assert (cache_dir / "0001.pcm").exists()
